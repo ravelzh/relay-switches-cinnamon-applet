@@ -194,7 +194,7 @@
         "type": "spinbutton",
         "description": "Status check interval",
         "tooltip": "0 = no automatic polling (status is read when the menu opens).",
-        "default": 30,
+        "default": 60,
         "min": 0,
         "max": 600,
         "step": 5,

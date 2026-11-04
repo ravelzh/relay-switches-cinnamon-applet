@@ -14,7 +14,9 @@ Schaltern und liest den echten Zustand vom Board zurück.
 - Mehrere Hosts pro Schalter werden gemeinsam geschaltet, z. B. eine
   Steckdosenleiste auf zwei Boards.
 - Gruppen fassen mehrere Schalter zu einem zusätzlichen Schalter zusammen.
-- Echter Status: der Status-Pfad wird gelesen, statt den Zustand zu raten.
+- Echter Status: der Status-Pfad wird gelesen, statt den Zustand zu raten –
+  ein Schalter, der außerhalb des Applets umgelegt wurde (Web-UI, anderes
+  Gerät, `relayctl`), wird also korrekt angezeigt.
 - Symbol in der Leiste, optional Zähler (`2/4`) oder die Namen der aktiven Schalter.
 - Regelmäßige Statusabfrage, optional Benachrichtigung, wenn ein Gerät nicht antwortet.
 - CLI `relayctl` für Scripts, Hotkeys und Cron; sie liest die exportierte
@@ -42,27 +44,27 @@ Aus dem Quellcode (die Applet-Dateien liegen im Wurzelverzeichnis des Repository
 git clone https://github.com/ravelzh/relay-switches-cinnamon-applet.git
 cd relay-switches-cinnamon-applet
 
-# Applet-Dateien
+./install.sh                    # Applet-Dateien, relayctl, deutsche Übersetzung
+./install.sh --panel --reload   # ... und in die Leiste hängen, Cinnamon neu laden
+sudo ./install.sh --for raveloffice --all    # anderes Profil
+```
+
+Oder von Hand:
+
+```bash
 install -d ~/.local/share/cinnamon/applets/relay-switches@ravel
 install -m 644 metadata.json applet.js settings-schema.json icon.png \
         ~/.local/share/cinnamon/applets/relay-switches@ravel/
-
-# Übersetzungen (braucht gettext)
-for po in po/*.po; do
-    lang="$(basename "$po" .po)"
-    install -d "$HOME/.local/share/locale/$lang/LC_MESSAGES"
-    msgfmt -o "$HOME/.local/share/locale/$lang/LC_MESSAGES/relay-switches@ravel.mo" "$po"
-done
-
-# optional: CLI
+install -d ~/.local/share/locale/de/LC_MESSAGES
+msgfmt -o ~/.local/share/locale/de/LC_MESSAGES/relay-switches@ravel.mo po/de.po
 install -Dm 755 relayctl ~/.local/bin/relayctl
 ```
 
 Cinnamon neu laden (oder neu anmelden):
 
 ```bash
-dbus-send --session --dest org.Cinnamon --object-path /org/Cinnamon \
-  --type=method_call org.Cinnamon.Eval string:'global.reexec_self()'
+gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
+  --method org.Cinnamon.Eval 'global.reexec_self()'
 ```
 
 Danach das Applet hinzufügen: Rechtsklick auf die Leiste → **Applets** →
@@ -145,6 +147,16 @@ rm -f ~/.local/bin/relayctl            # nur wenn die CLI installiert wurde
 
 - Benötigt Cinnamon 5.8 oder neuer.
 - HTTP-Anfragen laufen über `curl` (asynchron, ohne Shell).
+- Fragt standardmäßig alle 60 s ab und pausiert bei gesperrtem
+  Bildschirm; ein Klick auf den Leisten-Eintrag aktualisiert immer sofort.
+- Statusquelle: läuft der zentrale Sammler `cinnamon-statusd`
+  (`~/.cache/cinnamon-statusd/status.json`, alle 15 s neu), liest die
+  regelmäßige Aktualisierung diesen Snapshot, statt pro Schalter ein `curl`
+  zu starten. Änderungen von außen kommen dann mit höchstens einem
+  Sammler-Intervall Verzögerung an. Alles, was du selbst auslöst (Menü öffnen,
+  Klick, „Status aktualisieren", Schalten), fragt die Bretter direkt – dort wird
+  nie ein veralteter Wert gezeigt. Ohne Sammler läuft jede Abfrage wie bisher
+  über `curl`.
 - Symbolische Symbolnamen enden auf `-symbolic` und folgen der Leistenfarbe.
 - Nach Änderungen an den Applet-Dateien Cinnamon neu laden (Alt+F2, `r`, Enter).
 

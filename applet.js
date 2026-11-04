@@ -10,6 +10,12 @@
  *
  * Status: GET <status path>. Responses such as {"on": true}, true/false,
  * 1/0 or on/off are understood. Unreachable devices are marked "offline".
+ *
+ * Status source: if the central collector (cinnamon-statusd, see
+ * ~/.cache/cinnamon-statusd/status.json) is running, its snapshot is used for
+ * the periodic refresh - no fork per switch. Every action that the user can
+ * observe (open menu, click, manual refresh, switching) reads the boards
+ * directly, so the display never drifts from the real hardware state.
  */
 
 const Applet = imports.ui.applet;
@@ -20,9 +26,16 @@ const Gio = imports.gi.Gio;
 const GLib = imports.gi.GLib;
 const Main = imports.ui.main;
 const Util = imports.misc.util;
+const ScreenSaver = imports.misc.screenSaver;
 const Gettext = imports.gettext;
 
 const UUID = "relay-switches@ravel";
+
+/* Optional central status collector (systemd --user unit cinnamon-statusd).
+ * It polls the boards in its own process and writes a JSON snapshot; reading
+ * that snapshot costs one file read instead of one curl fork per switch.
+ * Missing or stale file => the applet queries the boards directly. */
+const STATUS_JSON = GLib.get_home_dir() + "/.cache/cinnamon-statusd/status.json";
 
 Gettext.bindtextdomain(UUID, GLib.get_user_data_dir() + "/locale");
 
@@ -71,14 +84,38 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         this._lastRefresh = 0;
         this._currentIcon = null;
         this._removed = false;
+        this._statusCache = null;   // last snapshot of the status file
+        this._statusCacheAt = 0;
+        this._statusMonitor = null;
 
         this.menuManager = new PopupMenu.PopupMenuManager(this);
         this.menu = new Applet.AppletPopupMenu(this, orientation);
         this.menuManager.addMenu(this.menu);
 
+        /* Polling nur bei aktivem Benutzer: bei gesperrtem Bildschirm schläft
+         * der Timer (kein curl, keine Forks); nach dem Entsperren wird genau
+         * einmal direkt vom Board gelesen. */
+        this._screenSaver = null;
+        try {
+            this._screenSaver = new ScreenSaver.ScreenSaverProxy();
+            this._screenSaver.connectSignal("ActiveChanged", (proxy, sender, params) => {
+                if (this._removed) return;
+                if (!params[0]) this._refreshAll(true);
+            });
+        } catch (e) {
+            this._screenSaver = null;   // ohne Proxy wird eben weiter gepollt
+        }
+
+        /* Opening the menu must show the real state - even when the switch was
+         * flipped elsewhere (web UI, another machine, relayctl). */
+        this.menu.connect("open-state-changed", (menu, isOpen) => {
+            if (isOpen) this._refreshAll(true);
+        });
+
         this._initSettings(instanceId);
 
         this._onConfigChanged();
+        this._watchStatusFile();
         this._schedulePoll();
     }
 
@@ -275,8 +312,84 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         return null;
     }
 
-    /* Read the status of every host of a switch */
-    _querySwitch(sw, callback) {
+    /* ------------------------------------------------------- Status cache */
+
+    /* Read a snapshot of the status file. A file read is orders of magnitude
+     * cheaper than a fork; the result is kept for one second so that a poll
+     * cycle with several switches parses the file only once. */
+    _statusSnapshot() {
+        let now = Date.now();
+        if (this._statusCache !== null && (now - this._statusCacheAt) < 1000) {
+            return this._statusCache;
+        }
+
+        let data = null;
+        try {
+            let [ok, contents] = GLib.file_get_contents(STATUS_JSON);
+            if (ok && contents) {
+                data = JSON.parse(new TextDecoder("utf-8").decode(contents));
+            }
+        } catch (e) {
+            data = null;   // service not installed, file partially written, ...
+        }
+
+        this._statusCache = data;
+        this._statusCacheAt = now;
+        return data;
+    }
+
+    /* Cached state of a switch, or null when no usable value exists. Stale
+     * data is discarded on purpose: a fork is better than a wrong display. */
+    _cachedState(sw) {
+        let data = this._statusSnapshot();
+        if (!data || !data.relays) return null;
+
+        let entry = data.relays[sw.name];
+        if (!entry || typeof entry.ts !== "number") return null;
+
+        /* The service writes every "interval" seconds. Accept up to 1.5
+         * intervals + 5 s of age, never more than 30 s. */
+        let interval = Math.max(5, Number(data.interval) || 15);
+        let maxAge = Math.min(30, Math.round(interval * 1.5 + 5));
+        let now = Math.floor(Date.now() / 1000);
+        if ((now - entry.ts) > maxAge) return null;
+        if (typeof data.ts === "number" && (now - data.ts) > maxAge) return null;
+
+        return {
+            on: entry.on === true,
+            offline: entry.offline === true,
+            cached: true
+        };
+    }
+
+    /* Pick up a rewritten status file immediately (no fork, no waiting for the
+     * next poll). Without the service this never fires. */
+    _watchStatusFile() {
+        try {
+            let file = Gio.File.new_for_path(STATUS_JSON);
+            this._statusMonitor = file.monitor_file(Gio.FileMonitorFlags.NONE, null);
+            this._statusMonitor.connect("changed", () => {
+                if (this._removed) return;
+                this._statusCache = null;
+                this._refreshAll(false);
+            });
+        } catch (e) {
+            this._statusMonitor = null;   // optional feature, nothing to clean up
+        }
+    }
+
+    /* Read the status of every host of a switch.
+     * fresh === true always queries the boards over HTTP - that is the path for
+     * everything the user triggers right now. */
+    _querySwitch(sw, fresh, callback) {
+        if (!fresh) {
+            let cached = this._cachedState(sw);
+            if (cached) {
+                callback(cached);
+                return;
+            }
+        }
+
         let total = sw.hosts.length;
         if (total === 0) {
             callback({ on: false, offline: true });
@@ -488,8 +601,9 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         this._renderGroupFor(sw.name);
 
         this._setHosts(sw, on, (failed, total) => {
-            /* Read the real state from the board afterwards – do not guess */
-            this._querySwitch(sw, result => {
+            /* Read the real state from the board afterwards - do not guess,
+             * and never from the cache: it still holds the old value. */
+            this._querySwitch(sw, true, result => {
                 if (this._removed) return;
 
                 st.busy = false;
@@ -529,15 +643,19 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
     _refreshAll(force) {
         if (this._removed) return;
 
+        /* force = triggered by the user: query the boards directly (a few
+         * forks, only on interaction). Otherwise the collector snapshot is
+         * good enough. */
         let now = GLib.get_monotonic_time();
-        if (!force && (now - this._lastRefresh) < 400000) return;   // 0.4 s throttle
+        let throttle = force ? 1500000 : 400000;   // 1.5 s / 0.4 s
+        if ((now - this._lastRefresh) < throttle) return;
         this._lastRefresh = now;
 
         this._switches.forEach(sw => {
             let st = this._stateOf(sw.name);
             if (st.busy) return;
 
-            this._querySwitch(sw, result => {
+            this._querySwitch(sw, !!force, result => {
                 if (this._removed) return;
 
                 st.known = !result.offline;
@@ -563,7 +681,13 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
 
         this._pollSource = GLib.timeout_add_seconds(
             GLib.PRIORITY_DEFAULT, Math.max(5, Math.round(interval)), () => {
-                this._refreshAll(true);
+                if (this._removed) return GLib.SOURCE_REMOVE;
+                /* Gesperrter Bildschirm: niemand sieht die Anzeige - Timer
+                 * stillhalten, bis der Benutzer zurück ist. */
+                if (this._screenSaver && this._screenSaver.screenSaverActive) {
+                    return GLib.SOURCE_CONTINUE;
+                }
+                this._refreshAll(false);
                 return GLib.SOURCE_CONTINUE;
             });
     }
@@ -639,7 +763,8 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
     /* -------------------------------------------------------------- Applet API */
 
     on_applet_clicked(event) {
-        this._refreshAll(false);
+        /* Panel click: read the real state, do not trust the snapshot */
+        this._refreshAll(true);
         this.menu.toggle();
     }
 
@@ -668,6 +793,15 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         if (this._pollSource) {
             GLib.source_remove(this._pollSource);
             this._pollSource = 0;
+        }
+
+        if (this._statusMonitor) {
+            try {
+                this._statusMonitor.cancel();
+            } catch (e) {
+                // monitor already gone
+            }
+            this._statusMonitor = null;
         }
 
         if (this.settings) this.settings.finalize();

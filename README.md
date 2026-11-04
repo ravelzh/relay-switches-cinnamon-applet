@@ -13,7 +13,9 @@ state back from the board.
 - Any number of switches, each with its own name, icon, hosts and paths.
 - Several hosts per switch are switched together, e.g. one power strip on two boards.
 - Groups combine several switches into one additional switch.
-- Real status: the applet reads the status path instead of assuming the state.
+- Real status: the applet reads the status path instead of assuming the state,
+  so a switch flipped outside the applet (web UI, another machine, `relayctl`)
+  shows up correctly.
 - Panel icon, optional counter (`2/4`) or the names of the active switches.
 - Periodic status polling, optional notification when a device does not answer.
 - `relayctl` CLI for scripts, hotkeys and cron; it reads the exported
@@ -41,27 +43,27 @@ From source (the applet files are in the root of this repository):
 git clone https://github.com/ravelzh/relay-switches-cinnamon-applet.git
 cd relay-switches-cinnamon-applet
 
-# applet files
+./install.sh                    # applet files, relayctl, German translation
+./install.sh --panel --reload   # ... and put it on the panel, then reload Cinnamon
+sudo ./install.sh --for raveloffice --all    # another profile
+```
+
+Or by hand:
+
+```bash
 install -d ~/.local/share/cinnamon/applets/relay-switches@ravel
 install -m 644 metadata.json applet.js settings-schema.json icon.png \
         ~/.local/share/cinnamon/applets/relay-switches@ravel/
-
-# translations (needs gettext)
-for po in po/*.po; do
-    lang="$(basename "$po" .po)"
-    install -d "$HOME/.local/share/locale/$lang/LC_MESSAGES"
-    msgfmt -o "$HOME/.local/share/locale/$lang/LC_MESSAGES/relay-switches@ravel.mo" "$po"
-done
-
-# optional: CLI
+install -d ~/.local/share/locale/de/LC_MESSAGES
+msgfmt -o ~/.local/share/locale/de/LC_MESSAGES/relay-switches@ravel.mo po/de.po
 install -Dm 755 relayctl ~/.local/bin/relayctl
 ```
 
 Reload Cinnamon (or log in again):
 
 ```bash
-dbus-send --session --dest org.Cinnamon --object-path /org/Cinnamon \
-  --type=method_call org.Cinnamon.Eval string:'global.reexec_self()'
+gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
+  --method org.Cinnamon.Eval 'global.reexec_self()'
 ```
 
 Then add the applet: right-click the panel → **Applets** → **Relay Switches**.
@@ -142,6 +144,15 @@ rm -f ~/.local/bin/relayctl            # only if the CLI was installed
 
 - Requires Cinnamon 5.8 or newer.
 - HTTP requests use `curl` (asynchronous, without a shell).
+- Polls every 60 s by default and stops polling while the screen is
+  locked; a click on the panel entry always refreshes from the boards at once.
+- Status source: if the central collector `cinnamon-statusd` is running
+  (`~/.cache/cinnamon-statusd/status.json`, refreshed every 15 s), the periodic
+  refresh reads that snapshot instead of starting one `curl` per switch. The
+  applet then follows external changes with a delay of at most one collector
+  cycle. Everything the user triggers (open menu, click, "Refresh status",
+  switching) queries the boards directly, so no stale value is ever shown at the
+  moment it matters. Without the collector every poll uses `curl` as before.
 - Symbolic icon names end in `-symbolic` and follow the panel color.
 - After changing the applet files, reload Cinnamon (Alt+F2, `r`, Enter).
 
