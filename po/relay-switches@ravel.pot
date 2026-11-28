@@ -3,12 +3,11 @@
 # This file is distributed under the same license as the PACKAGE package.
 # FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
 #
-#, fuzzy
 msgid ""
 msgstr ""
-"Project-Id-Version: PACKAGE VERSION\n"
+"Project-Id-Version: relay-switches@ravel 1.2.0\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-10-29 23:53+0100\n"
+"POT-Creation-Date: 2026-11-28 13:15+0100\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -18,75 +17,82 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\n"
 
-#: applet.js:146
+#: applet.js:186
 #, javascript-format
 msgid "Switch %d"
 msgstr ""
 
-#: applet.js:166
+#: applet.js:206
 #, javascript-format
 msgid "Group %d"
 msgstr ""
 
-#: applet.js:367
+#: applet.js:488
 msgid "All on"
 msgstr ""
 
-#: applet.js:372
+#: applet.js:493
 msgid "All off"
 msgstr ""
 
 #. settings-schema.json->middle-click->options
-#: applet.js:380
+#: applet.js:501
 msgid "Refresh status"
 msgstr ""
 
-#: applet.js:385
+#: applet.js:506
 msgid "Settings"
 msgstr ""
 
-#: applet.js:421 applet.js:446 applet.js:586
+#: applet.js:543 applet.js:568 applet.js:765
 msgid "offline"
 msgstr ""
 
-#: applet.js:460
+#: applet.js:582
 msgid "Relays"
 msgstr ""
 
-#: applet.js:460
+#: applet.js:582
 #, javascript-format
 msgid "%d of %d on"
 msgstr ""
 
-#: applet.js:463 applet.js:607
+#: applet.js:585 applet.js:786
 #, javascript-format
 msgid "%d device offline"
 msgid_plural "%d devices offline"
 msgstr[0] ""
 msgstr[1] ""
 
-#: applet.js:506
+#: applet.js:638 applet.js:660
 msgid "Relay unreachable"
 msgstr ""
 
-#: applet.js:507
+#: applet.js:639
 #, javascript-format
-msgid "%s: %d of %d devices did not respond."
+msgid "%s: %d of %d device did not respond."
+msgid_plural "%s: %d of %d devices did not respond."
+msgstr[0] ""
+msgstr[1] ""
+
+#: applet.js:661
+#, javascript-format
+msgid "Unreachable: %s"
 msgstr ""
 
-#: applet.js:579
+#: applet.js:758
 msgid "Relay control"
 msgstr ""
 
-#: applet.js:588
+#: applet.js:767
 msgid "unknown"
 msgstr ""
 
-#: applet.js:590
+#: applet.js:769
 msgid "on"
 msgstr ""
 
-#: applet.js:590
+#: applet.js:769
 msgid "off"
 msgstr ""
 
@@ -145,15 +151,17 @@ msgstr ""
 
 #. settings-schema.json->info-label->description
 msgid ""
-"One row per switch in the menu. Several hosts (comma separated) are switched"
-" together; the status is read back from the board after every action."
+"One row per switch in the menu. Several hosts (comma separated) are switched "
+"together; the status is read back from the board after every action."
 msgstr ""
 
 #. settings-schema.json->switches->tooltip
 msgid ""
 "Order of the rows is the order in the menu, names must be unique.\n"
-"Host(s): 192.168.1.50 or http://board.local:8080 - separate several with commas.\n"
-"On/Off/Status are paths appended to the host; leave empty for the defaults (/relay?state=1, /relay?state=0, /relay)."
+"Host(s): 192.168.1.50 or http://board.local:8080 - separate several with "
+"commas.\n"
+"On/Off/Status are paths appended to the host; leave empty for the defaults (/"
+"relay?state=1, /relay?state=0, /relay)."
 msgstr ""
 
 #. settings-schema.json->switches->columns->title

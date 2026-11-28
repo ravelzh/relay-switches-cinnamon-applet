@@ -18,7 +18,8 @@ Schaltern und liest den echten Zustand vom Board zurück.
   ein Schalter, der außerhalb des Applets umgelegt wurde (Web-UI, anderes
   Gerät, `relayctl`), wird also korrekt angezeigt.
 - Symbol in der Leiste, optional Zähler (`2/4`) oder die Namen der aktiven Schalter.
-- Regelmäßige Statusabfrage, optional Benachrichtigung, wenn ein Gerät nicht antwortet.
+- Regelmäßige Statusabfrage (pausiert bei gesperrtem Bildschirm), optional
+  Benachrichtigung, wenn ein Gerät nicht antwortet.
 - CLI `relayctl` für Scripts, Hotkeys und Cron; sie liest die exportierte
   Konfiguration und läuft ohne Cinnamon.
 - Oberfläche auf Deutsch und Englisch.
@@ -45,7 +46,7 @@ git clone https://github.com/ravelzh/relay-switches-cinnamon-applet.git
 cd relay-switches-cinnamon-applet
 
 ./install.sh                    # Applet-Dateien, relayctl, deutsche Übersetzung
-./install.sh --panel --reload   # ... und in die Leiste hängen, Cinnamon neu laden
+./install.sh --panel --reload   # ... und in die Leiste hängen, neu laden
 sudo ./install.sh --for raveloffice --all    # anderes Profil
 ```
 
@@ -60,11 +61,11 @@ msgfmt -o ~/.local/share/locale/de/LC_MESSAGES/relay-switches@ravel.mo po/de.po
 install -Dm 755 relayctl ~/.local/bin/relayctl
 ```
 
-Cinnamon neu laden (oder neu anmelden):
+Applet (oder Cinnamon) neu laden:
 
 ```bash
 gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
-  --method org.Cinnamon.Eval 'global.reexec_self()'
+  --method org.Cinnamon.ReloadXlet 'relay-switches@ravel' 'APPLET'
 ```
 
 Danach das Applet hinzufügen: Rechtsklick auf die Leiste → **Applets** →
@@ -89,9 +90,10 @@ Relaisboards muss also nur der Host eingetragen werden:
 | --- | --- | --- | --- | --- | --- |
 | Kaffee | coffee-symbolic | 192.168.1.50 | /relay?state=1 | /relay?state=0 | /relay |
 
-Mehrere Hosts werden mit Komma getrennt, erlaubt sind IP-Adressen oder URLs
-(`http://board.local:8080`). Gruppen sind Zeilen auf derselben Seite und
-verweisen auf Schalternamen, z. B. *Media* = `TV, Verstärker`.
+Mehrere Hosts werden mit Komma, Semikolon oder Leerzeichen getrennt; erlaubt sind
+IP-Adressen oder `http://`/`https://`-URLs (`http://board.local:8080`). Gruppen
+sind Zeilen auf derselben Seite und verweisen mit Komma/Semikolon getrennt auf
+Schalternamen, z. B. *Media* = `TV, Verstärker`.
 
 ![Einstellungen](settings.png)
 
@@ -107,10 +109,11 @@ trotzdem.
 
 ## CLI
 
-`relayctl` liest die Konfiguration, die das Applet nach
-`~/.config/cinnamon/spices/relay-switches@ravel/switches.json` exportiert; die
-Datei wird bei jeder Änderung der Konfiguration neu geschrieben. Die CLI selbst
-braucht weder Cinnamon noch zusätzliche Pakete:
+`relayctl` liest die Konfiguration, die das Applet beim Laden und bei jeder
+Konfigurationsänderung automatisch nach
+`~/.config/cinnamon/spices/relay-switches@ravel/switches.json` exportiert. Die
+CLI selbst braucht weder Cinnamon noch zusätzliche Pakete und fragt mehrere
+Hosts/Schalter parallel ab:
 
 ```bash
 relayctl list
@@ -118,13 +121,18 @@ relayctl status
 relayctl on Kaffee
 relayctl off Media
 relayctl toggle Drucker
+relayctl all-on
 relayctl all-off
 ```
 
+Optionen: `-c <Pfad>` (Konfigurationsdatei), `-t <Sekunden>` (HTTP-Zeitlimit,
+Standard 5), `-q` (ohne Ausgabe).
+
 Namen werden zuerst exakt, dann als eindeutiger Teilstring gesucht.
-Gruppennamen werden auf ihre Mitglieder aufgelöst. Rückgabewert ist `1`, wenn
-ein Gerät nicht erreichbar war. Die Ausgabe ist englisch, das Applet selbst
-folgt der Desktop-Locale.
+Gruppennamen werden auf ihre Mitglieder aufgelöst. `toggle` bricht bei einem
+nicht erreichbaren Gerät mit Exit-Code `1` ab, statt es blind einzuschalten.
+Rückgabewert ist `1`, wenn ein Gerät nicht erreichbar war. Die Ausgabe ist
+englisch, das Applet selbst folgt der Desktop-Locale.
 
 Wurde das Applet aus dem Store installiert, liegt `relayctl` im Applet-Verzeichnis
 und braucht das Ausführungsrecht:
@@ -146,19 +154,18 @@ rm -f ~/.local/bin/relayctl            # nur wenn die CLI installiert wurde
 ## Hinweise
 
 - Benötigt Cinnamon 5.8 oder neuer.
-- HTTP-Anfragen laufen über `curl` (asynchron, ohne Shell).
-- Fragt standardmäßig alle 60 s ab und pausiert bei gesperrtem
-  Bildschirm; ein Klick auf den Leisten-Eintrag aktualisiert immer sofort.
-- Statusquelle: läuft der zentrale Sammler `cinnamon-statusd`
-  (`~/.cache/cinnamon-statusd/status.json`, alle 15 s neu), liest die
-  regelmäßige Aktualisierung diesen Snapshot, statt pro Schalter ein `curl`
-  zu starten. Änderungen von außen kommen dann mit höchstens einem
-  Sammler-Intervall Verzögerung an. Alles, was du selbst auslöst (Menü öffnen,
-  Klick, „Status aktualisieren", Schalten), fragt die Bretter direkt – dort wird
-  nie ein veralteter Wert gezeigt. Ohne Sammler läuft jede Abfrage wie bisher
-  über `curl`.
+- HTTP-Anfragen laufen asynchron im Cinnamon-Prozess über `libsoup` (Soup 3.0) —
+  keine `curl`-Subprozesse pro Abfrage.
+- Fragt standardmäßig alle 60 s ab und pausiert bei gesperrtem Bildschirm; beim
+  Öffnen des Menüs wird immer direkt vom Board aktualisiert.
+- Optionale Drittintegration: existiert ein lokaler Status-Snapshot unter
+  `~/.cache/cinnamon-statusd/status.json` (Verzeichnis vorhanden und Datei
+  aktuell), nutzt die periodische Aktualisierung diesen Snapshot statt eigener
+  HTTP-Abfragen. Alles vom Benutzer Ausgelöste (Menü öffnen, „Status
+  aktualisieren“, Schalten) fragt immer direkt die Boards ab.
 - Symbolische Symbolnamen enden auf `-symbolic` und folgen der Leistenfarbe.
-- Nach Änderungen an den Applet-Dateien Cinnamon neu laden (Alt+F2, `r`, Enter).
+- Nach Änderungen an den Applet-Dateien das Applet (`ReloadXlet`) oder Cinnamon
+  neu laden (Alt+F2, `r`, Enter).
 
 ## Lizenz
 

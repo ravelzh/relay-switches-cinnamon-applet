@@ -11,12 +11,14 @@
  * Status: GET <status path>. Responses such as {"on": true}, true/false,
  * 1/0 or on/off are understood. Unreachable devices are marked "offline".
  *
- * Status source: if the central collector (cinnamon-statusd, see
+ * Status source: if an optional local collector (cinnamon-statusd, see
  * ~/.cache/cinnamon-statusd/status.json) is running, its snapshot is used for
- * the periodic refresh - no fork per switch. Every action that the user can
- * observe (open menu, click, manual refresh, switching) reads the boards
- * directly, so the display never drifts from the real hardware state.
+ * periodic refreshes - no network requests from the applet. User actions
+ * (open menu, manual refresh, switching) always query the boards directly.
  */
+
+if (!imports.gi.versions.Soup)
+    imports.gi.versions.Soup = "3.0";
 
 const Applet = imports.ui.applet;
 const PopupMenu = imports.ui.popupMenu;
@@ -24,18 +26,20 @@ const Settings = imports.ui.settings;
 const St = imports.gi.St;
 const Gio = imports.gi.Gio;
 const GLib = imports.gi.GLib;
+const Soup = imports.gi.Soup;
 const Main = imports.ui.main;
 const Util = imports.misc.util;
 const ScreenSaver = imports.misc.screenSaver;
 const Gettext = imports.gettext;
 
 const UUID = "relay-switches@ravel";
+const DECODER = new TextDecoder("utf-8");
+const ENCODER = new TextEncoder();
 
-/* Optional central status collector (systemd --user unit cinnamon-statusd).
- * It polls the boards in its own process and writes a JSON snapshot; reading
- * that snapshot costs one file read instead of one curl fork per switch.
- * Missing or stale file => the applet queries the boards directly. */
-const STATUS_JSON = GLib.get_home_dir() + "/.cache/cinnamon-statusd/status.json";
+/* Optional local status collector (~/.cache/cinnamon-statusd/status.json).
+ * Missing or stale file => the applet queries the boards directly via Soup. */
+const STATUS_DIR = GLib.get_home_dir() + "/.cache/cinnamon-statusd";
+const STATUS_JSON = STATUS_DIR + "/status.json";
 
 Gettext.bindtextdomain(UUID, GLib.get_user_data_dir() + "/locale");
 
@@ -47,10 +51,11 @@ function ngettext(text, plural, count) {
     return Gettext.dngettext(UUID, text, plural, count);
 }
 
-/* Shorten a string to max characters, including the ellipsis */
+/* Shorten a string to max Unicode codepoints, including the ellipsis */
 function shorten(text, max) {
-    if (text.length <= max) return text;
-    return text.substr(0, max - 1).trim() + "…";
+    const chars = Array.from(String(text));
+    if (chars.length <= max) return chars.join("");
+    return chars.slice(0, max - 1).join("").trim() + "…";
 }
 
 
@@ -68,7 +73,7 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         this.panelIcon = "network-server-symbolic";
         this.panelIconOn = "";
         this.middleClick = "refresh";
-        this.pollInterval = 30;
+        this.pollInterval = 60;
         this.timeout = 5;
         this.notifyErrors = true;
         this.showAllItems = true;
@@ -76,39 +81,52 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         /* Runtime state */
         this._switches = [];
         this._groups = [];
-        this._state = {};          // name → { on, known, offline, busy }
-        this._items = {};          // name → PopupSwitchIconMenuItem
-        this._groupItems = {};     // name → PopupSwitchIconMenuItem
+        this._state = Object.create(null); // name → { on, known, offline, busy, querying, seq }
+        this._items = Object.create(null); // name → PopupSwitchIconMenuItem
+        this._groupItems = Object.create(null);
         this._headerItem = null;
         this._pollSource = 0;
-        this._lastRefresh = 0;
+        this._lastAutoRefresh = 0;
+        this._lastForceRefresh = 0;
         this._currentIcon = null;
+        this._lastLabel = null;
+        this._lastTooltip = null;
+        this._lastExportedJson = null;
         this._removed = false;
-        this._statusCache = null;   // last snapshot of the status file
+        this._statusCache = null;
         this._statusCacheAt = 0;
+        this._statusFile = Gio.File.new_for_path(STATUS_JSON);
         this._statusMonitor = null;
+        this._statusMonitorId = 0;
+
+        this._cancellable = new Gio.Cancellable();
+        this._httpSession = new Soup.Session({ timeout: this.timeout });
 
         this.menuManager = new PopupMenu.PopupMenuManager(this);
         this.menu = new Applet.AppletPopupMenu(this, orientation);
         this.menuManager.addMenu(this.menu);
 
-        /* Polling nur bei aktivem Benutzer: bei gesperrtem Bildschirm schläft
-         * der Timer (kein curl, keine Forks); nach dem Entsperren wird genau
-         * einmal direkt vom Board gelesen. */
+        /* Pause polling while screen is locked; refresh once on unlock */
         this._screenSaver = null;
+        this._screenSaverSignalId = 0;
         try {
             this._screenSaver = new ScreenSaver.ScreenSaverProxy();
-            this._screenSaver.connectSignal("ActiveChanged", (proxy, sender, params) => {
-                if (this._removed) return;
-                if (!params[0]) this._refreshAll(true);
-            });
+            this._screenSaverSignalId = this._screenSaver.connectSignal(
+                "ActiveChanged", (proxy, sender, params) => {
+                    if (this._removed) return;
+                    if (params[0]) {
+                        this._stopPoll();
+                    } else {
+                        this._schedulePoll();
+                        this._refreshAll(false);
+                    }
+                });
         } catch (e) {
-            this._screenSaver = null;   // ohne Proxy wird eben weiter gepollt
+            this._screenSaver = null;
         }
 
-        /* Opening the menu must show the real state - even when the switch was
-         * flipped elsewhere (web UI, another machine, relayctl). */
-        this.menu.connect("open-state-changed", (menu, isOpen) => {
+        /* Opening the menu must show the real state - even when flipped elsewhere */
+        this._menuOpenSignalId = this.menu.connect("open-state-changed", (menu, isOpen) => {
             if (isOpen) this._refreshAll(true);
         });
 
@@ -126,7 +144,7 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
 
         this.settings.bind("switches", "switchesConfig", () => this._onConfigChanged());
         this.settings.bind("groups", "groupsConfig", () => this._onConfigChanged());
-        this.settings.bind("show-all-items", "showAllItems", () => this._onConfigChanged());
+        this.settings.bind("show-all-items", "showAllItems", () => this._onMenuLayoutChanged());
 
         this.settings.bind("panel-display", "panelDisplay", () => this._updatePanel());
         this.settings.bind("panel-icon", "panelIcon", () => this._updatePanel());
@@ -134,11 +152,22 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         this.settings.bind("middle-click", "middleClick", null);
 
         this.settings.bind("poll-interval", "pollInterval", () => this._schedulePoll());
-        this.settings.bind("timeout", "timeout", null);
+        this.settings.bind("timeout", "timeout", () => {
+            if (this._httpSession)
+                this._httpSession.timeout = Math.max(1, Number(this.timeout) || 5);
+        });
         this.settings.bind("notify-errors", "notifyErrors", null);
+
+        if (this._httpSession)
+            this._httpSession.timeout = Math.max(1, Number(this.timeout) || 5);
     }
 
     /* ---------------------------------------------------------- Configuration */
+
+    _onMenuLayoutChanged() {
+        if (this._removed) return;
+        this._buildMenu();
+    }
 
     _onConfigChanged() {
         if (this._removed) return;
@@ -151,23 +180,31 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
             .filter(sw => sw.hosts.length > 0);
 
         /* Names must be unique: they are the key for state and groups */
-        let seen = Object.create(null);
+        let seenSwitches = Object.create(null);
         this._switches.forEach(sw => {
             let base = sw.name;
             let n = 2;
-            while (seen[sw.name]) sw.name = base + " (" + (n++) + ")";
-            seen[sw.name] = true;
+            while (seenSwitches[sw.name]) sw.name = base + " (" + (n++) + ")";
+            seenSwitches[sw.name] = true;
         });
 
         this._groups = groupRows
             .map((row, index) => this._normalizeGroup(row, index))
             .filter(gr => gr.members.length > 0);
 
+        let seenGroups = Object.create(null);
+        this._groups.forEach(gr => {
+            let base = gr.name;
+            let n = 2;
+            while (seenGroups[gr.name]) gr.name = base + " (" + (n++) + ")";
+            seenGroups[gr.name] = true;
+        });
+
         /* Drop state of switches that no longer exist */
-        let states = {};
+        let states = Object.create(null);
         this._switches.forEach(sw => {
             states[sw.name] = this._state[sw.name] ||
-                { on: false, known: false, offline: false, busy: false };
+                { on: false, known: false, offline: false, busy: false, querying: false, seq: 0 };
         });
         this._state = states;
 
@@ -230,7 +267,13 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
     /* ------------------------------------------------------------------- HTTP */
 
     _url(host, path) {
-        let base = /^[a-z][a-z0-9+.-]*:\/\//i.test(host) ? host : "http://" + host;
+        let base;
+        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(host)) {
+            if (!/^https?:\/\//i.test(host)) return null;
+            base = host;
+        } else {
+            base = "http://" + host;
+        }
         base = base.replace(/\/+$/, "");
         if (!path) return base;
         if (path.charAt(0) !== "/") path = "/" + path;
@@ -238,42 +281,59 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
     }
 
     _httpGet(url, callback) {
-        let timeout = Math.max(1, Number(this.timeout) || 5);
-        let argv = [
-            "curl", "-sS", "-g",
-            "--max-time", String(timeout),
-            "--connect-timeout", String(Math.min(timeout, 3)),
-            url
-        ];
-
-        let proc;
-        try {
-            proc = Gio.Subprocess.new(argv,
-                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
-        } catch (e) {
-            global.logError("relay-switches: cannot start curl: " + e);
+        if (!url || this._removed || !this._httpSession) {
             callback(false, "");
             return;
         }
 
-        proc.communicate_utf8_async(null, null, (p, res) => {
-            let ok = false;
-            let out = "";
-            try {
-                let [, stdout] = p.communicate_utf8_finish(res);
-                out = stdout || "";
-                ok = p.get_successful();
-            } catch (e) {
-                ok = false;
-            }
+        let msg;
+        try {
+            msg = Soup.Message.new("GET", url);
+        } catch (e) {
+            msg = null;
+        }
+        if (!msg) {
+            callback(false, "");
+            return;
+        }
 
-            if (this._removed) return;
-            try {
-                callback(ok, out);
-            } catch (e) {
-                global.logError("relay-switches: " + e);
-            }
-        });
+        let uri = msg.get_uri();
+        if (uri && uri.get_user()) {
+            msg.connect("authenticate", (m, auth, retrying) => {
+                if (!retrying) {
+                    auth.authenticate(uri.get_user(), uri.get_password() || "");
+                    return true;
+                }
+                return false;
+            });
+        }
+
+        this._httpSession.send_and_read_async(
+            msg,
+            GLib.PRIORITY_DEFAULT,
+            this._cancellable,
+            (session, res) => {
+                let ok = false;
+                let out = "";
+                try {
+                    let bytes = session.send_and_read_finish(res);
+                    let status = msg.get_status();
+                    ok = status >= 200 && status < 300;
+                    let data = bytes ? bytes.get_data() : null;
+                    if (data && data.length > 65536)
+                        data = data.subarray(0, 65536);
+                    out = data ? DECODER.decode(data) : "";
+                } catch (e) {
+                    ok = false;
+                }
+
+                if (this._removed) return;
+                try {
+                    callback(ok, out);
+                } catch (e) {
+                    global.logError("relay-switches: " + e);
+                }
+            });
     }
 
     _parseStateText(text) {
@@ -314,23 +374,23 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
 
     /* ------------------------------------------------------- Status cache */
 
-    /* Read a snapshot of the status file. A file read is orders of magnitude
-     * cheaper than a fork; the result is kept for one second so that a poll
-     * cycle with several switches parses the file only once. */
+    /* Read a snapshot of the optional status file (memoized for 5 s). */
     _statusSnapshot() {
         let now = Date.now();
-        if (this._statusCache !== null && (now - this._statusCacheAt) < 1000) {
+        if (this._statusCacheAt > 0 && (now - this._statusCacheAt) < 5000) {
             return this._statusCache;
         }
 
         let data = null;
-        try {
-            let [ok, contents] = GLib.file_get_contents(STATUS_JSON);
-            if (ok && contents) {
-                data = JSON.parse(new TextDecoder("utf-8").decode(contents));
+        if (GLib.file_test(STATUS_JSON, GLib.FileTest.IS_REGULAR)) {
+            try {
+                let [ok, contents] = GLib.file_get_contents(STATUS_JSON);
+                if (ok && contents) {
+                    data = JSON.parse(DECODER.decode(contents));
+                }
+            } catch (e) {
+                data = null;
             }
-        } catch (e) {
-            data = null;   // service not installed, file partially written, ...
         }
 
         this._statusCache = data;
@@ -338,8 +398,6 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         return data;
     }
 
-    /* Cached state of a switch, or null when no usable value exists. Stale
-     * data is discarded on purpose: a fork is better than a wrong display. */
     _cachedState(sw) {
         let data = this._statusSnapshot();
         if (!data || !data.relays) return null;
@@ -347,10 +405,8 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         let entry = data.relays[sw.name];
         if (!entry || typeof entry.ts !== "number") return null;
 
-        /* The service writes every "interval" seconds. Accept up to 1.5
-         * intervals + 5 s of age, never more than 30 s. */
         let interval = Math.max(5, Number(data.interval) || 15);
-        let maxAge = Math.min(30, Math.round(interval * 1.5 + 5));
+        let maxAge = Math.min(180, Math.max(30, Math.round(interval * 3)));
         let now = Math.floor(Date.now() / 1000);
         if ((now - entry.ts) > maxAge) return null;
         if (typeof data.ts === "number" && (now - data.ts) > maxAge) return null;
@@ -362,25 +418,34 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         };
     }
 
-    /* Pick up a rewritten status file immediately (no fork, no waiting for the
-     * next poll). Without the service this never fires. */
+    /* Only watch status.json if its parent directory actually exists (avoids
+     * GLib's 4-second missing-directory polling timer). */
     _watchStatusFile() {
+        if (!GLib.file_test(STATUS_DIR, GLib.FileTest.IS_DIR)) {
+            this._statusMonitor = null;
+            return;
+        }
         try {
-            let file = Gio.File.new_for_path(STATUS_JSON);
+            let file = this._statusFile || Gio.File.new_for_path(STATUS_JSON);
             this._statusMonitor = file.monitor_file(Gio.FileMonitorFlags.NONE, null);
-            this._statusMonitor.connect("changed", () => {
-                if (this._removed) return;
-                this._statusCache = null;
-                this._refreshAll(false);
-            });
+            this._statusMonitorId = this._statusMonitor.connect(
+                "changed", (monitor, changedFile, otherFile, eventType) => {
+                    if (this._removed) return;
+                    if (eventType !== Gio.FileMonitorEvent.CHANGES_DONE_HINT &&
+                        eventType !== Gio.FileMonitorEvent.CREATED) {
+                        return;
+                    }
+                    if (this._screenSaver && this._screenSaver.screenSaverActive)
+                        return;
+                    this._statusCacheAt = 0;
+                    this._statusCache = null;
+                    this._refreshAll(false);
+                });
         } catch (e) {
-            this._statusMonitor = null;   // optional feature, nothing to clean up
+            this._statusMonitor = null;
         }
     }
 
-    /* Read the status of every host of a switch.
-     * fresh === true always queries the boards over HTTP - that is the path for
-     * everything the user triggers right now. */
     _querySwitch(sw, fresh, callback) {
         if (!fresh) {
             let cached = this._cachedState(sw);
@@ -413,7 +478,6 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
         });
     }
 
-    /* Switch every host of a switch on or off */
     _setHosts(sw, on, callback) {
         let total = sw.hosts.length;
         if (total === 0) {
@@ -441,8 +505,8 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
 
     _buildMenu() {
         this.menu.removeAll();
-        this._items = {};
-        this._groupItems = {};
+        this._items = Object.create(null);
+        this._groupItems = Object.create(null);
         this._headerItem = null;
 
         this._headerItem = new PopupMenu.PopupMenuItem("", { reactive: false });
@@ -510,7 +574,10 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
 
     _stateOf(name) {
         if (!this._state[name]) {
-            this._state[name] = { on: false, known: false, offline: false, busy: false };
+            this._state[name] = {
+                on: false, known: false, offline: false,
+                busy: false, querying: false, seq: 0
+            };
         }
         return this._state[name];
     }
@@ -581,44 +648,61 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
     /* ---------------------------------------------------------------- Actions */
 
     _onSwitchToggled(sw, value) {
-        if (this._stateOf(sw.name).busy) return;
+        let st = this._stateOf(sw.name);
+        if (st.busy) {
+            if (this._items[sw.name])
+                this._items[sw.name].setToggleState(!!st.on);
+            return;
+        }
         this._applySwitch(sw, value);
     }
 
     _onGroupToggled(gr, value) {
+        let started = 0;
+        let seen = Object.create(null);
         gr.members.forEach(name => {
+            if (seen[name]) return;
+            seen[name] = true;
             let sw = this._switches.find(candidate => candidate.name === name);
             if (!sw) return;
             if (this._stateOf(sw.name).busy) return;
+            started++;
             this._applySwitch(sw, value);
         });
+        if (started === 0)
+            this._renderGroup(gr);
     }
 
-    _applySwitch(sw, on, callback) {
+    _applySwitch(sw, on, callback, suppressNotify) {
         let st = this._stateOf(sw.name);
+        const seq = ++st.seq;
         st.busy = true;
+        st.querying = false;
         this._renderItem(sw);
         this._renderGroupFor(sw.name);
 
         this._setHosts(sw, on, (failed, total) => {
-            /* Read the real state from the board afterwards - do not guess,
-             * and never from the cache: it still holds the old value. */
+            if (this._removed) return;
+            /* Read the real state from the board afterwards - never from cache */
             this._querySwitch(sw, true, result => {
                 if (this._removed) return;
 
                 st.busy = false;
-                st.known = !result.offline;
-                st.offline = result.offline;
-                st.on = result.on;
+                if (st.seq === seq) {
+                    st.known = !result.offline;
+                    st.offline = result.offline;
+                    st.on = result.on;
+                }
 
                 this._renderItem(sw);
                 this._renderGroupFor(sw.name);
                 this._renderHeader();
                 this._updatePanel();
 
-                if (failed > 0 && this.notifyErrors) {
+                if (!suppressNotify && failed > 0 && this.notifyErrors) {
                     Main.notify(_("Relay unreachable"),
-                        _("%s: %d of %d devices did not respond.")
+                        ngettext("%s: %d of %d device did not respond.",
+                                 "%s: %d of %d devices did not respond.", total)
                             .format(sw.name, failed, total));
                 }
 
@@ -634,59 +718,84 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
     }
 
     _setAll(on) {
-        this._switches.forEach(sw => {
-            if (this._stateOf(sw.name).busy) return;
-            this._applySwitch(sw, on);
+        const targets = this._switches.filter(sw => !this._stateOf(sw.name).busy);
+        if (targets.length === 0) return;
+
+        let pending = targets.length;
+        const failedNames = [];
+
+        targets.forEach(sw => {
+            this._applySwitch(sw, on, failed => {
+                if (failed > 0) failedNames.push(sw.name);
+                if (--pending === 0 && failedNames.length > 0 && this.notifyErrors) {
+                    Main.notify(_("Relay unreachable"),
+                        _("Unreachable: %s").format(failedNames.join(", ")));
+                }
+            }, true);
         });
     }
 
     _refreshAll(force) {
         if (this._removed) return;
 
-        /* force = triggered by the user: query the boards directly (a few
-         * forks, only on interaction). Otherwise the collector snapshot is
-         * good enough. */
         let now = GLib.get_monotonic_time();
-        let throttle = force ? 1500000 : 400000;   // 1.5 s / 0.4 s
-        if ((now - this._lastRefresh) < throttle) return;
-        this._lastRefresh = now;
+        if (force) {
+            if ((now - this._lastForceRefresh) < 300000) return;
+            this._lastForceRefresh = now;
+        } else {
+            if ((now - this._lastAutoRefresh) < 400000) return;
+            this._lastAutoRefresh = now;
+        }
 
-        this._switches.forEach(sw => {
+        const targets = this._switches.filter(sw => {
             let st = this._stateOf(sw.name);
-            if (st.busy) return;
+            return !st.busy && (!st.querying || force);
+        });
+        if (targets.length === 0) return;
+
+        let pending = targets.length;
+        targets.forEach(sw => {
+            let st = this._stateOf(sw.name);
+            const reqSeq = ++st.seq;
+            st.querying = true;
 
             this._querySwitch(sw, !!force, result => {
+                st.querying = false;
                 if (this._removed) return;
 
-                st.known = !result.offline;
-                st.offline = result.offline;
-                st.on = result.on;
+                if (!st.busy && st.seq === reqSeq) {
+                    st.known = !result.offline;
+                    st.offline = result.offline;
+                    st.on = result.on;
+                    this._renderItem(sw);
+                    this._renderGroupFor(sw.name);
+                }
 
-                this._renderItem(sw);
-                this._renderGroupFor(sw.name);
-                this._renderHeader();
-                this._updatePanel();
+                if (--pending === 0) {
+                    this._renderHeader();
+                    this._updatePanel();
+                }
             });
         });
     }
 
-    _schedulePoll() {
+    _stopPoll() {
         if (this._pollSource) {
             GLib.source_remove(this._pollSource);
             this._pollSource = 0;
         }
+    }
+
+    _schedulePoll() {
+        this._stopPoll();
 
         let interval = Number(this.pollInterval) || 0;
         if (interval <= 0 || this._removed) return;
+        if (this._screenSaver && this._screenSaver.screenSaverActive) return;
 
         this._pollSource = GLib.timeout_add_seconds(
             GLib.PRIORITY_DEFAULT, Math.max(5, Math.round(interval)), () => {
                 if (this._removed) return GLib.SOURCE_REMOVE;
-                /* Gesperrter Bildschirm: niemand sieht die Anzeige - Timer
-                 * stillhalten, bis der Benutzer zurück ist. */
-                if (this._screenSaver && this._screenSaver.screenSaverActive) {
-                    return GLib.SOURCE_CONTINUE;
-                }
                 this._refreshAll(false);
                 return GLib.SOURCE_CONTINUE;
             });
@@ -725,16 +834,23 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
                 label = shorten(active.join(", "), 42);
             }
         }
-        this.set_applet_label(label);
+        if (label !== this._lastLabel) {
+            this._lastLabel = label;
+            this.set_applet_label(label);
+        }
 
         if (offline > 0) {
             lines.push("", ngettext("%d device offline", "%d devices offline", offline)
                 .format(offline));
         }
-        this.set_applet_tooltip(lines.join("\n"));
+        let tooltip = lines.join("\n");
+        if (tooltip !== this._lastTooltip) {
+            this._lastTooltip = tooltip;
+            this.set_applet_tooltip(tooltip);
+        }
 
         let icon = (active.length > 0 && this.panelIconOn) ? this.panelIconOn : this.panelIcon;
-        this._setPanelIcon(icon);
+        this._setPanelIcon(icon || "network-server-symbolic");
     }
 
     _setPanelIcon(icon) {
@@ -763,8 +879,6 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
     /* -------------------------------------------------------------- Applet API */
 
     on_applet_clicked(event) {
-        /* Panel click: read the real state, do not trust the snapshot */
-        this._refreshAll(true);
         this.menu.toggle();
     }
 
@@ -789,32 +903,57 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
 
     on_applet_removed_from_panel() {
         this._removed = true;
+        this._cancellable.cancel();
+        this._stopPoll();
 
-        if (this._pollSource) {
-            GLib.source_remove(this._pollSource);
-            this._pollSource = 0;
+        if (this._httpSession) {
+            try {
+                this._httpSession.abort();
+            } catch (e) {}
+            this._httpSession = null;
         }
 
+        if (this._screenSaver && this._screenSaverSignalId) {
+            try {
+                this._screenSaver.disconnectSignal(this._screenSaverSignalId);
+            } catch (e) {}
+            this._screenSaverSignalId = 0;
+        }
+        this._screenSaver = null;
+
         if (this._statusMonitor) {
+            if (this._statusMonitorId) {
+                try {
+                    this._statusMonitor.disconnect(this._statusMonitorId);
+                } catch (e) {}
+                this._statusMonitorId = 0;
+            }
             try {
                 this._statusMonitor.cancel();
-            } catch (e) {
-                // monitor already gone
-            }
+            } catch (e) {}
             this._statusMonitor = null;
+        }
+
+        if (this._menuOpenSignalId && this.menu) {
+            try {
+                this.menu.disconnect(this._menuOpenSignalId);
+            } catch (e) {}
+            this._menuOpenSignalId = 0;
+        }
+
+        if (this.menu) {
+            this.menu.destroy();
+            this.menu = null;
         }
 
         if (this.settings) this.settings.finalize();
     }
 
-    /* Export the configuration for the CLI (relayctl) */
+    /* Export the configuration asynchronously for the CLI (relayctl) */
     _exportConfig() {
         try {
             let dir = GLib.get_user_config_dir() + "/cinnamon/spices/" + UUID;
-            GLib.mkdir_with_parents(dir, 0o755);
-
             let data = {
-                generated: new Date().toISOString(),
                 switches: this._switches.map(sw => ({
                     name: sw.name,
                     icon: sw.icon,
@@ -829,8 +968,26 @@ class RelaySwitchesApplet extends Applet.TextIconApplet {
                     members: gr.members,
                 })),
             };
+            let json = JSON.stringify(data, null, 2);
+            if (json === this._lastExportedJson) return;
+            this._lastExportedJson = json;
 
-            GLib.file_set_contents(dir + "/switches.json", JSON.stringify(data, null, 2));
+            GLib.mkdir_with_parents(dir, 0o755);
+            let file = Gio.File.new_for_path(dir + "/switches.json");
+            file.replace_contents_bytes_async(
+                new GLib.Bytes(ENCODER.encode(json)),
+                null,
+                false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION,
+                this._cancellable,
+                (obj, res) => {
+                    try {
+                        obj.replace_contents_finish(res);
+                    } catch (e) {
+                        if (!this._removed)
+                            global.logWarning("relay-switches: cannot export configuration: " + e);
+                    }
+                });
         } catch (e) {
             global.logWarning("relay-switches: cannot export configuration: " + e);
         }

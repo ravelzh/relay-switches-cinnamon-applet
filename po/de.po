@@ -3,10 +3,10 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: relay-switches@ravel 1.0.0\n"
+"Project-Id-Version: relay-switches@ravel 1.2.0\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-10-29 23:53+0100\n"
-"PO-Revision-Date: 2026-10-29 23:20+0100\n"
+"POT-Creation-Date: 2026-11-28 13:15+0100\n"
+"PO-Revision-Date: 2026-11-28 13:15+0100\n"
 "Last-Translator: ravel\n"
 "Language-Team: German\n"
 "Language: de\n"
@@ -15,75 +15,82 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
-#: applet.js:146
+#: applet.js:186
 #, javascript-format
 msgid "Switch %d"
 msgstr "Schalter %d"
 
-#: applet.js:166
+#: applet.js:206
 #, javascript-format
 msgid "Group %d"
 msgstr "Gruppe %d"
 
-#: applet.js:367
+#: applet.js:488
 msgid "All on"
 msgstr "Alle einschalten"
 
-#: applet.js:372
+#: applet.js:493
 msgid "All off"
 msgstr "Alle ausschalten"
 
 #. settings-schema.json->middle-click->options
-#: applet.js:380
+#: applet.js:501
 msgid "Refresh status"
 msgstr "Status aktualisieren"
 
-#: applet.js:385
+#: applet.js:506
 msgid "Settings"
 msgstr "Einstellungen"
 
-#: applet.js:421 applet.js:446 applet.js:586
+#: applet.js:543 applet.js:568 applet.js:765
 msgid "offline"
 msgstr "offline"
 
-#: applet.js:460
+#: applet.js:582
 msgid "Relays"
 msgstr "Relais"
 
-#: applet.js:460
+#: applet.js:582
 #, javascript-format
 msgid "%d of %d on"
 msgstr "%d von %d an"
 
-#: applet.js:463 applet.js:607
+#: applet.js:585 applet.js:786
 #, javascript-format
 msgid "%d device offline"
 msgid_plural "%d devices offline"
 msgstr[0] "%d Gerät offline"
 msgstr[1] "%d Geräte offline"
 
-#: applet.js:506
+#: applet.js:638 applet.js:660
 msgid "Relay unreachable"
 msgstr "Relais nicht erreichbar"
 
-#: applet.js:507
+#: applet.js:639
 #, javascript-format
-msgid "%s: %d of %d devices did not respond."
-msgstr "%s: %d von %d Geräten antworten nicht."
+msgid "%s: %d of %d device did not respond."
+msgid_plural "%s: %d of %d devices did not respond."
+msgstr[0] "%s: %d von %d Gerät antwortet nicht."
+msgstr[1] "%s: %d von %d Geräten antworten nicht."
 
-#: applet.js:579
+#: applet.js:661
+#, javascript-format
+msgid "Unreachable: %s"
+msgstr "Nicht erreichbar: %s"
+
+#: applet.js:758
 msgid "Relay control"
 msgstr "Relais-Steuerung"
 
-#: applet.js:588
+#: applet.js:767
 msgid "unknown"
 msgstr "unbekannt"
 
-#: applet.js:590
+#: applet.js:769
 msgid "on"
 msgstr "an"
 
-#: applet.js:590
+#: applet.js:769
 msgid "off"
 msgstr "aus"
 

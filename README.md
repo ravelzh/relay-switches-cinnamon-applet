@@ -17,7 +17,8 @@ state back from the board.
   so a switch flipped outside the applet (web UI, another machine, `relayctl`)
   shows up correctly.
 - Panel icon, optional counter (`2/4`) or the names of the active switches.
-- Periodic status polling, optional notification when a device does not answer.
+- Periodic status polling (paused when screen is locked), optional notification
+  when a device does not answer.
 - `relayctl` CLI for scripts, hotkeys and cron; it reads the exported
   configuration and runs without Cinnamon.
 - English and German user interface.
@@ -44,7 +45,7 @@ git clone https://github.com/ravelzh/relay-switches-cinnamon-applet.git
 cd relay-switches-cinnamon-applet
 
 ./install.sh                    # applet files, relayctl, German translation
-./install.sh --panel --reload   # ... and put it on the panel, then reload Cinnamon
+./install.sh --panel --reload   # ... and put it on the panel, then reload
 sudo ./install.sh --for raveloffice --all    # another profile
 ```
 
@@ -59,11 +60,11 @@ msgfmt -o ~/.local/share/locale/de/LC_MESSAGES/relay-switches@ravel.mo po/de.po
 install -Dm 755 relayctl ~/.local/bin/relayctl
 ```
 
-Reload Cinnamon (or log in again):
+Reload the applet (or Cinnamon):
 
 ```bash
 gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
-  --method org.Cinnamon.Eval 'global.reexec_self()'
+  --method org.Cinnamon.ReloadXlet 'relay-switches@ravel' 'APPLET'
 ```
 
 Then add the applet: right-click the panel → **Applets** → **Relay Switches**.
@@ -87,9 +88,9 @@ only the host has to be entered:
 | --- | --- | --- | --- | --- | --- |
 | Coffee | coffee-symbolic | 192.168.1.50 | /relay?state=1 | /relay?state=0 | /relay |
 
-Hosts are separated by commas and may be IP addresses or URLs
-(`http://board.local:8080`). Groups are rows on the same page and refer to
-switch names, e.g. *Media* = `TV, Amplifier`.
+Hosts may be IP addresses or `http://`/`https://` URLs (`http://board.local:8080`),
+separated by commas, semicolons or whitespace. Groups are rows on the same page
+and refer to switch names separated by commas/semicolons, e.g. *Media* = `TV, Amplifier`.
 
 ![Settings](settings.png)
 
@@ -105,10 +106,10 @@ switched.
 
 ## CLI
 
-`relayctl` reads the configuration the applet exports to
-`~/.config/cinnamon/spices/relay-switches@ravel/switches.json`, which is written
-whenever the configuration changes. The CLI itself needs neither Cinnamon nor
-extra packages:
+`relayctl` reads the configuration the applet automatically exports to
+`~/.config/cinnamon/spices/relay-switches@ravel/switches.json` on load and on
+configuration changes. The CLI itself needs neither Cinnamon nor extra packages
+and queries hosts in parallel:
 
 ```bash
 relayctl list
@@ -116,12 +117,17 @@ relayctl status
 relayctl on Coffee
 relayctl off Media
 relayctl toggle Printer
+relayctl all-on
 relayctl all-off
 ```
 
+Options: `-c <path>` (config file), `-t <seconds>` (HTTP timeout, default 5),
+`-q` (quiet).
+
 Names are matched exactly first, then as an unambiguous substring. Group names
-expand to their members. The exit code is `1` if a device could not be reached.
-Its output is English, the applet itself follows the desktop locale.
+expand to their members. `toggle` refuses to switch an offline device (`exit 1`)
+instead of guessing. The exit code is `1` if a device could not be reached. Its
+output is English; the applet itself follows the desktop locale.
 
 When the applet was installed from the store, `relayctl` sits inside the applet
 directory and needs the execute bit:
@@ -143,18 +149,17 @@ rm -f ~/.local/bin/relayctl            # only if the CLI was installed
 ## Notes
 
 - Requires Cinnamon 5.8 or newer.
-- HTTP requests use `curl` (asynchronous, without a shell).
+- HTTP requests run asynchronously in-process via Cinnamon's `libsoup` (Soup 3.0)
+  with zero subprocess forks per poll.
 - Polls every 60 s by default and stops polling while the screen is
-  locked; a click on the panel entry always refreshes from the boards at once.
-- Status source: if the central collector `cinnamon-statusd` is running
-  (`~/.cache/cinnamon-statusd/status.json`, refreshed every 15 s), the periodic
-  refresh reads that snapshot instead of starting one `curl` per switch. The
-  applet then follows external changes with a delay of at most one collector
-  cycle. Everything the user triggers (open menu, click, "Refresh status",
-  switching) queries the boards directly, so no stale value is ever shown at the
-  moment it matters. Without the collector every poll uses `curl` as before.
+  locked; opening the menu always refreshes directly from the boards.
+- Optional third-party integration: if a local status snapshot exists at
+  `~/.cache/cinnamon-statusd/status.json` (directory present and file fresh),
+  periodic refreshes read that snapshot instead of polling over HTTP; user
+  actions (opening the menu, "Refresh status", switching) always query the
+  boards directly.
 - Symbolic icon names end in `-symbolic` and follow the panel color.
-- After changing the applet files, reload Cinnamon (Alt+F2, `r`, Enter).
+- After changing the applet files, reload the applet (`ReloadXlet`) or Cinnamon (Alt+F2, `r`, Enter).
 
 ## License
 

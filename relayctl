@@ -2,9 +2,9 @@
 """relayctl - switch the relays configured in the Cinnamon applet
 "relay-switches@ravel", without Cinnamon: from scripts, hotkeys or cron.
 
-The configuration is exported by the applet to
+The configuration is exported automatically by the applet on load and on
+configuration changes to
     ~/.config/cinnamon/spices/relay-switches@ravel/switches.json
-(open the applet once after changing switches).
 
 Examples:
     relayctl list
@@ -17,10 +17,12 @@ Examples:
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
 import sys
+import urllib.parse
 import urllib.request
 
 UUID = "relay-switches@ravel"
@@ -28,6 +30,7 @@ CONFIG_PATH = os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
     "cinnamon", "spices", UUID, "switches.json",
 )
+MAX_RESPONSE_BYTES = 65536
 
 COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 OK = "\033[32m" if COLOR else ""
@@ -39,67 +42,94 @@ END = "\033[0m" if COLOR else ""
 
 # --------------------------------------------------------------------- Configuration
 
-def split_list(value):
-    """The applet exports lists, hand-written configs often use "a, b"."""
+def split_list(value, allow_whitespace=False):
+    """The applet exports lists; hand-written configs often use 'a, b'."""
     if not value:
         return []
     if isinstance(value, str):
-        return [part.strip() for part in re.split(r"[,;]", value) if part.strip()]
+        pattern = r"[\s,;]+" if allow_whitespace else r"[,;]+"
+        return [part.strip() for part in re.split(pattern, value) if part.strip()]
     return [str(part).strip() for part in value if str(part).strip()]
 
 
 def load_config(path):
     if not os.path.exists(path):
         sys.exit("No configuration found: %s\n"
-                 "Open the applet once (or reload Cinnamon) so that the switches "
+                 "Enable the applet (or reload Cinnamon) so that the switches "
                  "are exported." % path)
 
-    with open(path, "r", encoding="utf-8") as handle:
-        data = json.load(handle)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as error:
+        sys.exit("Cannot read configuration %s: %s" % (path, error))
+
+    if not isinstance(data, dict):
+        sys.exit("Invalid configuration format in %s (expected JSON object)." % path)
 
     switches = []
-    for row in data.get("switches", []):
+    for row in data.get("switches") or []:
+        if not isinstance(row, dict):
+            continue
+        hosts = split_list(row.get("hosts"), allow_whitespace=True)
+        if not hosts:
+            continue
         switches.append({
-            "name": row.get("name", "?"),
-            "hosts": split_list(row.get("hosts")),
+            "name": str(row.get("name", "?")),
+            "hosts": hosts,
             "on": row.get("on_path") or "/relay?state=1",
             "off": row.get("off_path") or "/relay?state=0",
             "status": row.get("status_path") or "/relay",
         })
 
-    groups = {
-        row.get("name", "?"): split_list(row.get("members"))
-        for row in data.get("groups", [])
-    }
+    groups = {}
+    for row in data.get("groups") or []:
+        if isinstance(row, dict):
+            groups[str(row.get("name", "?"))] = split_list(row.get("members"))
 
     return switches, groups
 
 
 def resolve(switches, groups, name):
-    """Name -> list of switches (groups are expanded)."""
+    """Name -> deduplicated list of switches (groups are expanded)."""
+    found = None
     for switch in switches:
         if switch["name"].lower() == name.lower():
-            return [switch]
+            found = [switch]
+            break
 
-    for group, members in groups.items():
-        if group.lower() == name.lower():
+    if found is None:
+        for group, members in groups.items():
+            if group.lower() == name.lower():
+                found = []
+                for member in members:
+                    found.extend(resolve(switches, {}, member))
+                break
+
+    if found is None:
+        # Partial match, as long as it is unambiguous
+        matches = [switch for switch in switches if name.lower() in switch["name"].lower()]
+        if len(matches) == 1:
+            found = matches
+        else:
             found = []
-            for member in members:
-                found.extend(resolve(switches, {}, member))
-            return found
 
-    # Partial match, as long as it is unambiguous
-    matches = [switch for switch in switches if name.lower() in switch["name"].lower()]
-    if len(matches) == 1:
-        return matches
-
-    return []
+    seen = set()
+    unique = []
+    for sw in found:
+        if sw["name"] not in seen:
+            seen.add(sw["name"])
+            unique.append(sw)
+    return unique
 
 
 # ---------------------------------------------------------------------------- HTTP
 
 def build_url(host, path):
     base = host if "://" in host else "http://" + host
+    parsed = urllib.parse.urlsplit(base)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
     base = base.rstrip("/")
     if not path:
         return base
@@ -107,9 +137,11 @@ def build_url(host, path):
 
 
 def http_get(url, timeout):
+    if not url:
+        return False, "invalid or unsupported URL scheme"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
-            return True, response.read().decode("utf-8", "replace")
+            return True, response.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
     except Exception as error:  # noqa: BLE001 - network errors have many causes
         return False, str(error)
 
@@ -155,10 +187,19 @@ def parse_state(text):
 
 def query(switch, timeout):
     """True / False / None (None = offline)."""
-    results = []
-    for host in switch["hosts"]:
-        ok, body = http_get(build_url(host, switch["status"]), timeout)
-        results.append(parse_state(body) if ok else None)
+    urls = [build_url(host, switch["status"]) for host in switch["hosts"]]
+    if not urls:
+        return None
+
+    def fetch(url):
+        ok, body = http_get(url, timeout)
+        return parse_state(body) if ok else None
+
+    if len(urls) == 1:
+        return fetch(urls[0])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
+        results = list(pool.map(fetch, urls))
 
     if not results or any(result is None for result in results):
         return None
@@ -167,20 +208,27 @@ def query(switch, timeout):
 
 def apply(switch, state, timeout):
     path = switch["on"] if state else switch["off"]
-    ok = True
-    for host in switch["hosts"]:
-        success, _error = http_get(build_url(host, path), timeout)
-        ok = ok and success
-    return ok
+    urls = [build_url(host, path) for host in switch["hosts"]]
+    if not urls:
+        return False
+
+    def send(url):
+        success, _error = http_get(url, timeout)
+        return success
+
+    if len(urls) == 1:
+        return send(urls[0])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
+        return all(pool.map(send, urls))
 
 
-def status_line(switch, timeout):
-    state = query(switch, timeout)
+def format_status_line(name, state):
     if state is None:
-        return "%s%-20s %s%s" % (BAD, switch["name"], "offline", END)
+        return "%s%-20s %s%s" % (BAD, name, "offline", END)
     if state:
-        return "%s%-20s %s%s" % (OK, switch["name"], "on", END)
-    return "%s%-20s %s%s" % (OFF, switch["name"], "off", END)
+        return "%s%-20s %s%s" % (OK, name, "on", END)
+    return "%s%-20s %s%s" % (OFF, name, "off", END)
 
 
 def main():
@@ -213,17 +261,21 @@ def main():
         return 0
 
     if args.command == "status":
-        for switch in switches:
-            say(status_line(switch, args.timeout))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(switches))) as pool:
+            states = list(pool.map(lambda sw: query(sw, args.timeout), switches))
+        for switch, state in zip(switches, states):
+            say(format_status_line(switch["name"], state))
         for group, members in groups.items():
             say("%-20s %s (%s)" % (group, "group", ", ".join(members)))
         return 0
 
     if args.command in ("all-on", "all-off"):
         wanted = args.command == "all-on"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(switches))) as pool:
+            results = list(pool.map(lambda sw: apply(sw, wanted, args.timeout), switches))
         failed = 0
-        for switch in switches:
-            if apply(switch, wanted, args.timeout):
+        for switch, ok in zip(switches, results):
+            if ok:
                 say("%s%s: %s%s" % (OK if wanted else OFF, switch["name"],
                                     "on" if wanted else "off", END))
             else:
@@ -238,16 +290,27 @@ def main():
     if not targets:
         sys.exit("Unknown switch: %s" % args.target)
 
-    failed = 0
-    for switch in targets:
+    def handle_target(switch):
         if args.command == "toggle":
-            wanted = not bool(query(switch, args.timeout))
+            current = query(switch, args.timeout)
+            if current is None:
+                return switch, None, False
+            wanted = not current
         elif args.command == "on":
             wanted = True
         else:
             wanted = False
+        return switch, wanted, apply(switch, wanted, args.timeout)
 
-        if apply(switch, wanted, args.timeout):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        outcomes = list(pool.map(handle_target, targets))
+
+    failed = 0
+    for switch, wanted, ok in outcomes:
+        if wanted is None:
+            failed += 1
+            sys.stderr.write("%s%s: offline (cannot toggle)%s\n" % (BAD, switch["name"], END))
+        elif ok:
             say("%s%s: %s%s" % (OK if wanted else OFF, switch["name"],
                                 "on" if wanted else "off", END))
         else:
